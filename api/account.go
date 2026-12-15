@@ -5,6 +5,8 @@ import (
 	"io/ioutil"
 	"log"
 	"net/url"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/spf13/viper"
@@ -109,9 +111,39 @@ func writeTokensToConfig(t Tokens) {
 		log.Fatal(err)
 	}
 
-	err = ioutil.WriteFile(viper.ConfigFileUsed(), ts, 0666)
+	err = writeFileAtomic(viper.ConfigFileUsed(), ts)
 
 	if err != nil {
 		log.Fatal(err)
 	}
+}
+
+// Writes the config via a temp file + rename so concurrent baton processes
+// can't corrupt it. ioutil.WriteFile is an open(O_TRUNC) followed by one
+// write at offset 0; when two processes refresh a token at the same time
+// (e.g. a status bar polling `baton status` while a token is expired) and
+// the shorter JSON lands last, the longer write's tail bytes survive past
+// the end of the file, and every later run dies parsing the config with
+// "invalid character '}' after top-level value". rename(2) is atomic, so
+// the file on disk is always a complete parseable document.
+func writeFileAtomic(path string, data []byte) error {
+	tmp, err := ioutil.TempFile(filepath.Dir(path), filepath.Base(path)+".tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // no-op once rename has consumed the file
+
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	// TempFile creates 0600; ioutil.WriteFile(0666) leaves 0644 under umask 022
+	if err := os.Chmod(tmpName, 0644); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
 }
